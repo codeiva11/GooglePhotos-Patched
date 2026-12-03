@@ -209,7 +209,6 @@ jobs:
             -p "${{ env.PATCH_PATH }}" \
             -e "GmsCore support" \
             -e "Enable DCIM folders backup control" \
-            -d "Custom Morphe branding" \
             -e "Flag manager & Toolkit" \
             -O components="both" \
             --unsigned \
@@ -226,14 +225,23 @@ jobs:
             exit $MOD_RC
           fi
 
+          # Bundle 1.19.0 removed the standalone "Official package name" patch:
+          # the official package is now the "Custom branding" patch's package-name
+          # option (it sets PackageNameConfig.useOfficialPackageName, read by the
+          # GmsCore finalize blocks). The old -e "Official package name" matched
+          # nothing, so the original APK silently kept the morphe package and the
+          # package guard failed the run (47052342372). Keep stock name/icons so
+          # this flavour stays a true "original": official package, stock label.
           echo "🧩 [2/2] Building Original Package (com.google.android.apps.photos)..."
           java -jar morphe-cli.jar patch \
             -f \
             -p "${{ env.PATCH_PATH }}" \
-            -e "Official package name" \
+            -e "Custom branding" \
+            -O package-name="com.google.android.apps.photos" \
+            -O app-name="Photos" \
+            -O change-icon=false \
             -e "GmsCore support" \
             -e "Enable DCIM folders backup control" \
-            -d "Custom Morphe branding" \
             -e "Flag manager & Toolkit" \
             -O components="both" \
             --unsigned \
