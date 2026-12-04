@@ -26,13 +26,17 @@ import java.util.Set;
  * 3. Back up while roaming = true
  * 4. Back up photos over data = true
  * 5. Device Camera folder is checked and automatically included in backup.
- * 6. Preserves any manual changes the user makes in the UI.
+ * 6. Every folder under DCIM (Screenshots, Instagram, ...) is automatically
+ *    included in backup by default.
+ * 7. Preserves any manual changes the user makes in the UI: a folder the user
+ *    turns off is never turned back on by this patch — only genuinely new
+ *    DCIM folders are added later.
  */
 public final class BackupSettingsHooks {
     private BackupSettingsHooks() {}
 
     private static final String BACKUP_PREFS_FILE = "photos.backup.backup_prefs";
-    private static final String KEY_APPLIED = "morphe_backup_defaults_applied_v7";
+    private static final String KEY_APPLIED = "morphe_backup_defaults_applied_v8";
 
     // Preference keys from APK disassembly (rzs enum)
     private static final String KEY_DAILY_DATA_CAP = "backup_prefs_daily_data_cap";
@@ -42,6 +46,10 @@ public final class BackupSettingsHooks {
     private static final String KEY_USE_DATA_FOR_PHOTOS = "backup_prefs_use_data_for_photos";
     private static final String KEY_USE_DATA_FOR_VIDEOS = "backup_prefs_use_data_for_videos";
     private static final String KEY_LOCAL_BACKUP_FOLDERS = "photos.backup.backup_local_folders";
+    // Bucket IDs this patch has auto-added so far. A folder the user turns off
+    // stays in this set, so it is never re-added — only folders discovered
+    // for the first time are added.
+    private static final String KEY_AUTO_ADDED_FOLDERS = "morphe_auto_added_folders";
 
     // Pre-calculated bucket IDs for common Android /DCIM/Camera paths
     private static final Set<String> KNOWN_CAMERA_BUCKET_IDS = new HashSet<>();
@@ -115,6 +123,57 @@ public final class BackupSettingsHooks {
     }
 
     /**
+     * Resolves MediaStore bucket IDs for every folder under DCIM that currently
+     * holds photos or videos (DCIM/Camera, DCIM/Screenshots, DCIM/Instagram, ...).
+     * Uses RELATIVE_PATH, so no filesystem listing is needed (scoped-storage safe).
+     * A folder with no media yet has no bucket ID — nothing to back up until
+     * media appears; it is picked up automatically on the next call.
+     */
+    public static Set<String> resolveDcimBucketIds(Context context) {
+        Set<String> set = new HashSet<>();
+        if (context == null) return set;
+        try {
+            ContentResolver cr = context.getContentResolver();
+            if (cr == null) return set;
+            String selection = MediaStore.MediaColumns.RELATIVE_PATH + " LIKE ?";
+            String[] args = new String[] { "DCIM/%" };
+            try (Cursor cursor = cr.query(
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                    new String[] { MediaStore.Images.Media.BUCKET_ID },
+                    selection, args, null)) {
+                if (cursor != null) {
+                    int col = cursor.getColumnIndex(MediaStore.Images.Media.BUCKET_ID);
+                    if (col >= 0) {
+                        while (cursor.moveToNext()) {
+                            String bId = cursor.getString(col);
+                            if (bId != null && !bId.isEmpty()) {
+                                set.add(bId);
+                            }
+                        }
+                    }
+                }
+            }
+            try (Cursor cursor = cr.query(
+                    MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                    new String[] { MediaStore.Video.Media.BUCKET_ID },
+                    selection, args, null)) {
+                if (cursor != null) {
+                    int col = cursor.getColumnIndex(MediaStore.Video.Media.BUCKET_ID);
+                    if (col >= 0) {
+                        while (cursor.moveToNext()) {
+                            String bId = cursor.getString(col);
+                            if (bId != null && !bId.isEmpty()) {
+                                set.add(bId);
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return set;
+    }
+
+    /**
      * Called in BackupPreferences.Builder.<init>() to set default values for mobile data.
      */
     public static void initBackupPreferencesBuilder(Object builder) {
@@ -144,11 +203,17 @@ public final class BackupSettingsHooks {
             }
 
             Set<String> cameraBuckets = resolveCameraBucketIds(context);
+            Set<String> dcimBuckets = resolveDcimBucketIds(context);
             Set<String> existingFolders = prefs.getStringSet(KEY_LOCAL_BACKUP_FOLDERS, null);
             Set<String> mergedFolders = new HashSet<>(cameraBuckets);
+            mergedFolders.addAll(dcimBuckets);
             if (existingFolders != null) {
                 mergedFolders.addAll(existingFolders);
             }
+            // Remember everything this patch auto-added, so later runs only add
+            // genuinely new folders and never re-add one the user removed.
+            Set<String> autoAdded = new HashSet<>(cameraBuckets);
+            autoAdded.addAll(dcimBuckets);
 
             SharedPreferences.Editor editor = prefs.edit();
             editor.putLong(KEY_DAILY_DATA_CAP, Long.MAX_VALUE);
@@ -158,10 +223,11 @@ public final class BackupSettingsHooks {
             editor.putBoolean(KEY_USE_DATA_FOR_PHOTOS, true);
             editor.putBoolean(KEY_USE_DATA_FOR_VIDEOS, true);
             editor.putStringSet(KEY_LOCAL_BACKUP_FOLDERS, mergedFolders);
+            editor.putStringSet(KEY_AUTO_ADDED_FOLDERS, autoAdded);
             editor.putBoolean(KEY_APPLIED, true);
             editor.commit(); // Synchronous commit to ensure immediate visibility
 
-            Logger.printInfo(() -> "Morphe: Seeded backup defaults (Unlimited, Roaming, Photos+Videos, Camera folders: " + mergedFolders.size() + ")");
+            Logger.printInfo(() -> "Morphe: Seeded backup defaults (Unlimited, Roaming, Photos+Videos, Camera+DCIM folders: " + mergedFolders.size() + ")");
         } catch (Throwable t) {
             Logger.printException(() -> "Morphe: Failed to seed backup defaults", t);
         }
@@ -179,14 +245,29 @@ public final class BackupSettingsHooks {
             SharedPreferences prefs = context.getSharedPreferences(BACKUP_PREFS_FILE, Context.MODE_PRIVATE);
             boolean defaultsApplied = prefs.getBoolean(KEY_APPLIED, false);
 
-            if (!defaultsApplied || !prefs.getBoolean(KEY_USE_DATA_FOR_PHOTOS, false)) {
-                // Ensure default values are written to SharedPreferences
-                Set<String> cameraBuckets = resolveCameraBucketIds(context);
-                Set<String> existingFolders = prefs.getStringSet(KEY_LOCAL_BACKUP_FOLDERS, null);
-                Set<String> mergedFolders = new HashSet<>(cameraBuckets);
-                if (existingFolders != null) {
-                    mergedFolders.addAll(existingFolders);
-                }
+            Set<String> cameraBuckets = resolveCameraBucketIds(context);
+            Set<String> dcimBuckets = resolveDcimBucketIds(context);
+            Set<String> existingFolders = prefs.getStringSet(KEY_LOCAL_BACKUP_FOLDERS, null);
+            Set<String> autoAdded = prefs.getStringSet(KEY_AUTO_ADDED_FOLDERS, null);
+            if (autoAdded == null) {
+                autoAdded = new HashSet<>();
+            }
+
+            // Only folders discovered for the first time are new. A folder the
+            // user turned off is already in autoAdded, so it is never re-added.
+            Set<String> newBuckets = new HashSet<>(dcimBuckets);
+            newBuckets.removeAll(autoAdded);
+
+            Set<String> mergedFolders = new HashSet<>(cameraBuckets);
+            mergedFolders.addAll(newBuckets);
+            if (existingFolders != null) {
+                mergedFolders.addAll(existingFolders);
+            }
+
+            if (!defaultsApplied || !prefs.getBoolean(KEY_USE_DATA_FOR_PHOTOS, false) || !newBuckets.isEmpty()) {
+                Set<String> newAutoAdded = new HashSet<>(autoAdded);
+                newAutoAdded.addAll(cameraBuckets);
+                newAutoAdded.addAll(dcimBuckets);
 
                 SharedPreferences.Editor editor = prefs.edit();
                 editor.putLong(KEY_DAILY_DATA_CAP, Long.MAX_VALUE);
@@ -196,6 +277,7 @@ public final class BackupSettingsHooks {
                 editor.putBoolean(KEY_USE_DATA_FOR_PHOTOS, true);
                 editor.putBoolean(KEY_USE_DATA_FOR_VIDEOS, true);
                 editor.putStringSet(KEY_LOCAL_BACKUP_FOLDERS, mergedFolders);
+                editor.putStringSet(KEY_AUTO_ADDED_FOLDERS, newAutoAdded);
                 editor.putBoolean(KEY_APPLIED, true);
                 editor.commit();
             }
@@ -220,13 +302,6 @@ public final class BackupSettingsHooks {
             setFieldSilently(rzuClass, rzuObj, "h", boolean.class, backupWhenRoaming);
 
             // Update folder set in rzuObj.s (photos.backup.backup_local_folders)
-            Set<String> cameraBuckets = resolveCameraBucketIds(context);
-            Set<String> existingFolders = prefs.getStringSet(KEY_LOCAL_BACKUP_FOLDERS, null);
-            Set<String> mergedFolders = new HashSet<>(cameraBuckets);
-            if (existingFolders != null) {
-                mergedFolders.addAll(existingFolders);
-            }
-
             try {
                 Class<?> immutableSetClass = rzuClass.getClassLoader().loadClass("com.google.common.collect.ImmutableSet");
                 Method copyOfMethod = null;
