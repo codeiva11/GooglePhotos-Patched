@@ -49,7 +49,8 @@ internal object BackupPreferencesStoreGetFingerprint : Fingerprint(
 val defaultBackupSettingsPatch = bytecodePatch(
     name = "Default backup settings",
     description = "Sets default backup settings: unlimited mobile data, backup while roaming, " +
-        "enables mobile data for photos and videos, and automatically enables Camera folder backup on launch.",
+        "enables mobile data for photos and videos, and automatically enables backup for the Camera folder " +
+        "and every folder under DCIM on launch (new DCIM folders are added later; a folder the user turns off stays off).",
     default = true,
 ) {
     compatibleWith(AppCompatibilities.GOOGLE_PHOTOS)
