@@ -538,17 +538,30 @@ def get_apkmirror_apk_playwright(variant_url, output_path, check_version_only=Fa
 # ---------------------------------------------------------------------------
 
 def check_version_feed():
-    """Fetches latest Google Photos version instantly via APKMirror RSS feed (<500ms)."""
+    """Fetches latest Google Photos version instantly via APKMirror RSS feed (<500ms).
+
+    The feed is ordered by PUBLICATION date, not by version: APKMirror
+    publishes Photos in pairs (e.g. 8.2.1 and 8.3.0 five seconds apart) and
+    the OLDER build is often published AFTER the newer one, so the first
+    <item> can be an older version. On 2026-12-05 the first item was
+    8.2.1.1033886229 (published 21:28:05 UTC), five seconds AFTER
+    8.3.0.1035852144 (21:28:00 UTC); taking the first title therefore
+    resolved the older version and the evening run shipped it, even though
+    the morning run had already built 8.3.0. Parse EVERY item and return
+    the HIGHEST version by version code, so the resolution can never go
+    backwards after a newer version was already built.
+    """
     try:
         import urllib.request
         feed_url = "https://www.apkmirror.com/apk/google-inc/photos/feed/"
         req = urllib.request.Request(feed_url, headers={"User-Agent": "Mozilla/5.0"})
         with urllib.request.urlopen(req, timeout=10) as resp:
             content = resp.read().decode("utf-8", errors="ignore")
-            match = re.search(r"<title>Google Photos ([0-9.]+)", content)
-            if match:
-                ver = match.group(1).rstrip(".")
-                print(f"[APKMirror Feed] Fast version discovery found: {ver}")
+            versions = re.findall(r"<title>Google Photos ([0-9.]+)", content)
+            if versions:
+                best = max(versions, key=_parse_version_tuple)
+                ver = best.rstrip(".")
+                print(f"[APKMirror Feed] Fast version discovery found {len(versions)} versions; highest: {ver}")
                 return ver
     except Exception as e:
         print(f"[APKMirror Feed] Fast check notice (will fallback): {e}")
