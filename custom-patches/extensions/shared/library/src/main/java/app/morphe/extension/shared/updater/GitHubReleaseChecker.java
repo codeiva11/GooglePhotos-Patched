@@ -2,8 +2,16 @@ package app.morphe.extension.shared.updater;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.job.JobInfo;
+import android.app.job.JobScheduler;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
@@ -34,6 +42,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Method;
 import java.net.HttpURLConnection;
 import java.net.URL;
@@ -50,17 +59,181 @@ public class GitHubReleaseChecker {
     private static boolean hasCheckedThisSession = false;
     private static final AtomicBoolean isSilentDownloading = new AtomicBoolean(false);
 
+    // Background silent-download scheduling (JobScheduler, no new
+    // dependency, no foreground service). Ported from Morphe-AutoBuilds.
+    //
+    // The periodic job is enqueued once from the onCreate hook and then runs
+    // on its own: it checks the release API and silently downloads +
+    // verifies the update into the private cache dir, even if the app is
+    // never opened again. setPersisted(true) makes the job survive the phone
+    // being switched off and on (it needs RECEIVE_BOOT_COMPLETED, added to
+    // the manifest by the update-checker resource patch). NETWORK_TYPE_ANY
+    // means any network, mobile data included.
+    //
+    // When a verified update is ready and the app is NOT open, the popup is
+    // shown over the home screen / whatever app is in front, via the
+    // SYSTEM_ALERT_WINDOW overlay (UpdateOverlayPopup). Android 10+ forbids
+    // background activity launches, so a dialog Activity cannot be started
+    // from the job; the overlay window is the only mechanism that can show
+    // the popup immediately without opening the app. It needs the one-time
+    // "Display over other apps" grant (SYSTEM_ALERT_WINDOW, declared by the
+    // update-checker resource patch; the user grants it once in Settings —
+    // the onCreate hook prompts for it). Until it is granted, the popup
+    // still appears on the next app open, and an ongoing notification (no
+    // POST_NOTIFICATIONS declared; best-effort on Android 13+) stays in the
+    // shade until the update is installed.
+    private static final int BACKGROUND_JOB_ID = 0x4D4F5250; // 'MORP'
+    private static final long BACKGROUND_CHECK_INTERVAL_MS = 6L * 60L * 60L * 1000L; // 6 hours
+    private static final String BACKGROUND_PREFS_NAME = "morphe_updater";
+    private static final String BACKGROUND_PREF_RELEASE_URL = "release_api_url";
+
+    // The Activity that last ran the onCreate hook, held weakly so it can
+    // never leak. The background run uses it (only if it is still alive) to
+    // show the install popup the moment a download finishes while the app
+    // is open; with no live Activity the popup is shown over the home
+    // screen / current app via the SYSTEM_ALERT_WINDOW overlay instead.
+    private static WeakReference<Activity> currentActivityRef;
+
+    // Silent-download timeouts: a ~227 MB APK on mobile data stalls between
+    // reads far longer than 20 s. 30 s connect / 120 s read is generous
+    // enough for slow mobile, yet still bounded so a dead connection aborts
+    // instead of hanging forever. (Read timeout applies per read() call,
+    // not to the whole download.)
+    private static final int SILENT_CONNECT_TIMEOUT_MS = 30000;
+    private static final int SILENT_READ_TIMEOUT_MS = 120000;
+
     public static void checkUpdateOnStartup(final Context context) {
         checkUpdateOnStartup(context, REPO_RELEASES_URL);
     }
 
     public static void checkUpdateOnStartup(final Context context, final String customUrl) {
-        if (hasCheckedThisSession || context == null) {
+        if (context == null) {
+            return;
+        }
+        if (context instanceof Activity) {
+            currentActivityRef = new WeakReference<>((Activity) context);
+            // One-time grant for the overlay popup (see UpdateOverlayPopup):
+            // without it the popup can only appear when the app is opened.
+            UpdateOverlayPopup.maybePromptOverlayPermission((Activity) context);
+        }
+
+        final String targetUrl = (customUrl != null && !customUrl.isEmpty() && !"null".equalsIgnoreCase(customUrl))
+                ? customUrl : REPO_RELEASES_URL;
+
+        // Enqueue the persisted background check (idempotent): after the
+        // first launch the update is downloaded without opening the app.
+        scheduleBackgroundUpdateCheck(context.getApplicationContext(), targetUrl);
+
+        if (hasCheckedThisSession) {
             return;
         }
         hasCheckedThisSession = true;
 
-        final String targetUrl = (customUrl != null && !customUrl.isEmpty()) ? customUrl : REPO_RELEASES_URL;
+        runUpdateCheck(context, targetUrl, null);
+    }
+
+    /**
+     * Background entry point, called by {@link UpdateCheckJobService}.
+     * No session gate: it checks the release API and silently downloads +
+     * verifies the update into the private cache dir. If the app happens to
+     * be open when a download finishes, the install popup is shown from the
+     * live Activity; otherwise it is shown over the home screen / current
+     * app via the SYSTEM_ALERT_WINDOW overlay (plus an ongoing notification)
+     * — the user never has to open the app to see it.
+     * {@code onFinished} runs exactly once when the check (and any download
+     * it started) is done, so the job can report completion.
+     */
+    public static void checkUpdateInBackground(final Context context, final Runnable onFinished) {
+        checkUpdateInBackground(context, null, onFinished);
+    }
+
+    public static void checkUpdateInBackground(final Context context, final String customUrl,
+                                               final Runnable onFinished) {
+        if (context == null) {
+            if (onFinished != null) onFinished.run();
+            return;
+        }
+        String targetUrl = customUrl;
+        if (targetUrl == null || targetUrl.isEmpty()) {
+            targetUrl = readPersistedReleaseUrl(context);
+        }
+        if (targetUrl == null || targetUrl.isEmpty()) {
+            targetUrl = REPO_RELEASES_URL;
+        }
+        runUpdateCheck(context.getApplicationContext(), targetUrl, onFinished);
+    }
+
+    /**
+     * Enqueues the persisted periodic background update check, once per
+     * install. Safe to call on every cold start: if the job is already
+     * scheduled this is a no-op.
+     */
+    public static void scheduleBackgroundUpdateCheck(Context context, String releaseUrl) {
+        try {
+            Context appContext = context.getApplicationContext();
+            if (appContext == null) appContext = context;
+            // Persist the release URL: the background service runs without
+            // the hook's arguments, so it reads the URL back from here.
+            if (releaseUrl != null && !releaseUrl.isEmpty()) {
+                appContext.getSharedPreferences(BACKGROUND_PREFS_NAME, Context.MODE_PRIVATE)
+                        .edit().putString(BACKGROUND_PREF_RELEASE_URL, releaseUrl).apply();
+            }
+            JobScheduler scheduler = (JobScheduler) appContext.getSystemService(Context.JOB_SCHEDULER_SERVICE);
+            if (scheduler == null) return;
+            if (scheduler.getPendingJob(BACKGROUND_JOB_ID) != null) return; // already scheduled
+            JobInfo.Builder builder = new JobInfo.Builder(BACKGROUND_JOB_ID,
+                    new ComponentName(appContext, UpdateCheckJobService.class))
+                    .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                    .setPeriodic(BACKGROUND_CHECK_INTERVAL_MS);
+            int result;
+            try {
+                // Persisted: the job survives the phone being switched off
+                // and on. Requires RECEIVE_BOOT_COMPLETED (added by the
+                // update-checker resource patch).
+                result = scheduler.schedule(builder.setPersisted(true).build());
+            } catch (SecurityException se) {
+                Logger.printException(() -> "Persisted job not permitted, scheduling non-persisted job", se);
+                result = scheduler.schedule(builder.setPersisted(false).build());
+            }
+            if (result != JobScheduler.RESULT_SUCCESS) {
+                final int scheduleResult = result;
+                Logger.printInfo(() -> "Background update check scheduling returned " + scheduleResult);
+            }
+        } catch (Exception e) {
+            Logger.printException(() -> "Failed to schedule background update check", e);
+        }
+    }
+
+    private static String readPersistedReleaseUrl(Context context) {
+        try {
+            Context appContext = context.getApplicationContext();
+            if (appContext == null) appContext = context;
+            return appContext.getSharedPreferences(BACKGROUND_PREFS_NAME, Context.MODE_PRIVATE)
+                    .getString(BACKGROUND_PREF_RELEASE_URL, null);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /**
+     * The shared check + silent-download flow. Runs on its own thread.
+     * {@code onFinished} is signalled exactly once: at every terminal point
+     * except when a silent download is started, in which case the
+     * downloader signals on completion instead. A live Activity (the one
+     * from the onCreate hook, if still alive) is used for the install popup;
+     * with no live Activity the run stays silent (overlay + notification).
+     */
+    private static void runUpdateCheck(final Context context, final String targetUrl,
+                                       final Runnable onFinished) {
+        final AtomicBoolean signalled = new AtomicBoolean(false);
+        final Runnable signalFinished = new Runnable() {
+            @Override
+            public void run() {
+                if (signalled.compareAndSet(false, true) && onFinished != null) {
+                    onFinished.run();
+                }
+            }
+        };
 
         new Thread(new Runnable() {
             @Override
@@ -74,6 +247,7 @@ public class GitHubReleaseChecker {
                     conn.setReadTimeout(10000);
 
                     if (conn.getResponseCode() != 200) {
+                        signalFinished.run();
                         return;
                     }
 
@@ -126,6 +300,7 @@ public class GitHubReleaseChecker {
                     }
 
                     if (downloadUrl == null) {
+                        signalFinished.run();
                         return;
                     }
 
@@ -166,24 +341,32 @@ public class GitHubReleaseChecker {
                         cleanupOldDownloads(context, apkFileName);
 
                         if (isVerifiedUpdateApk(context, finalFile, finalDownloadUrl)) {
-                            // Already completely downloaded and verified! Show instant install dialog directly
-                            new Handler(Looper.getMainLooper()).post(new Runnable() {
-                                @Override
-                                public void run() {
-                                    showReadyToInstallDialog(context, latestVersion, finalFile, finalCurrentVersion,
-                                            finalIsRebuild, finalAssetName);
-                                }
-                            });
+                            // Already completely downloaded and verified! Show the
+                            // install popup directly — instantly, with zero
+                            // wait: from the live Activity if the app is
+                            // open, else over the home screen / current app
+                            // via the overlay (see showUpdateReady).
+                            showUpdateReady(context, latestVersion, finalFile,
+                                    finalCurrentVersion, finalIsRebuild, finalAssetName);
+                            signalFinished.run();
                         } else {
-                            // Silently download the APK in the background first, then prompt for instant install
+                            // Silently download the APK in the background first, then prompt for instant install.
+                            // The downloader signals completion (it owns the terminal point now).
                             downloadApkSilently(context, latestVersion, finalDownloadUrl, finalCurrentVersion,
-                                    finalIsRebuild, finalAssetName, finalFile);
+                                    finalIsRebuild, finalAssetName, finalFile, signalFinished);
                         }
                     } else {
                         cleanupOldDownloads(context, null);
+                        // No newer version: the update (if any was pending)
+                        // is installed — clear the overlay popup and the
+                        // ongoing notification.
+                        UpdateOverlayPopup.removeOverlay();
+                        cancelUpdateReadyNotification(context);
+                        signalFinished.run();
                     }
                 } catch (Exception e) {
                     Logger.printException(() -> "Error checking for updates from GitHub", e);
+                    signalFinished.run();
                 }
             }
         }).start();
@@ -231,7 +414,7 @@ public class GitHubReleaseChecker {
         }
     }
 
-    private static int getDialogTheme(Context context) {
+    static int getDialogTheme(Context context) {
         try {
             int nightModeFlags = context.getResources().getConfiguration().uiMode & android.content.res.Configuration.UI_MODE_NIGHT_MASK;
             if (nightModeFlags == android.content.res.Configuration.UI_MODE_NIGHT_YES) {
@@ -265,7 +448,7 @@ public class GitHubReleaseChecker {
         }
     }
 
-    private static void styleDialogButtons(AlertDialog dialog) {
+    static void styleDialogButtons(AlertDialog dialog) {
         if (dialog == null) return;
         try {
             int color = getDialogButtonTextColor(dialog.getContext());
@@ -704,7 +887,13 @@ public class GitHubReleaseChecker {
         }
     }
 
-    private static void installApk(Context context, File apkFile) {
+    // Package-visible: called by UpdateOverlayPopup for the Install button
+    // of the overlay popup. Background-safe: from a non-Activity context no
+    // AlertDialog is ever shown (a dialog needs a window token); the
+    // "Install unknown apps" case opens Settings directly instead, and a
+    // launch failure is only logged — the overlay popup + notification stay
+    // up and the next background cycle / app open shows the popup again.
+    static void installApk(Context context, File apkFile) {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 boolean canInstall = false;
@@ -715,6 +904,13 @@ public class GitHubReleaseChecker {
                     canInstall = false;
                 }
                 if (!canInstall) {
+                    if (!(context instanceof Activity)) {
+                        // Background (overlay popup): no Activity to host a
+                        // dialog — open the setting directly. Allowed from
+                        // the background: the app holds SYSTEM_ALERT_WINDOW.
+                        openUnknownSourcesSettings(context);
+                        return;
+                    }
                     AlertDialog installPermissionDialog = new AlertDialog.Builder(context, getDialogTheme(context))
                             .setTitle("Permission Required")
                             .setMessage("Google Photos requires permission to install updates.\n\nPlease allow 'Install unknown apps' in the next screen, then tap Update again.")
@@ -788,14 +984,19 @@ public class GitHubReleaseChecker {
             context.startActivity(installIntent);
         } catch (Exception e) {
             Logger.printException(() -> "Error triggering package installer", e);
-            try {
-                AlertDialog installFailedDialog = new AlertDialog.Builder(context, getDialogTheme(context))
-                        .setTitle("Installation Failed")
-                        .setMessage("Could not start package installer: " + e.getMessage())
-                        .setPositiveButton("OK", null)
-                        .show();
-                styleDialogButtons(installFailedDialog);
-            } catch (Exception ignored) {}
+            // A dialog needs a live Activity; from the background there is
+            // none — the overlay popup + notification stay up, and the next
+            // background cycle / app open shows the popup again.
+            if (context instanceof Activity) {
+                try {
+                    AlertDialog installFailedDialog = new AlertDialog.Builder(context, getDialogTheme(context))
+                            .setTitle("Installation Failed")
+                            .setMessage("Could not start package installer: " + e.getMessage())
+                            .setPositiveButton("OK", null)
+                            .show();
+                    styleDialogButtons(installFailedDialog);
+                } catch (Exception ignored) {}
+            }
         }
     }
 
@@ -970,11 +1171,82 @@ public class GitHubReleaseChecker {
         return true;
     }
 
+    // Follow the release-asset redirect chain (github.com -> object storage)
+    // and return the final URL, or null after too many redirects. The Range
+    // header for resume must go on this final URL, not on the redirect hops.
+    private static String resolveDownloadUrl(String downloadUrl) throws IOException {
+        String currentUrl = downloadUrl;
+        int redirectCount = 0;
+        while (redirectCount < 7) {
+            URL url = new URL(currentUrl);
+            HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+            conn.setInstanceFollowRedirects(false);
+            conn.setRequestMethod("GET");
+            conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Android; Mobile) GooglePhotos-Patched-Updater");
+            conn.setRequestProperty("Accept-Encoding", "identity");
+            conn.setRequestProperty("Connection", "keep-alive");
+            conn.setConnectTimeout(SILENT_CONNECT_TIMEOUT_MS);
+            conn.setReadTimeout(SILENT_READ_TIMEOUT_MS);
+            int responseCode = conn.getResponseCode();
+            if (responseCode == HttpURLConnection.HTTP_MOVED_PERM
+                    || responseCode == HttpURLConnection.HTTP_MOVED_TEMP
+                    || responseCode == HttpURLConnection.HTTP_SEE_OTHER
+                    || responseCode == 307
+                    || responseCode == 308) {
+                String location = conn.getHeaderField("Location");
+                conn.disconnect();
+                if (location != null && !location.isEmpty()) {
+                    if (location.startsWith("/")) {
+                        URL base = new URL(currentUrl);
+                        currentUrl = new URL(base.getProtocol(), base.getHost(), base.getPort(), location).toString();
+                    } else {
+                        currentUrl = location;
+                    }
+                    redirectCount++;
+                    continue;
+                }
+            }
+            conn.disconnect();
+            return currentUrl;
+        }
+        return null;
+    }
+
+    private static HttpURLConnection openDownloadConnection(String url, long resumeFrom) throws IOException {
+        HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
+        conn.setInstanceFollowRedirects(false);
+        conn.setRequestMethod("GET");
+        conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Android; Mobile) GooglePhotos-Patched-Updater");
+        conn.setRequestProperty("Accept-Encoding", "identity");
+        conn.setRequestProperty("Connection", "keep-alive");
+        conn.setConnectTimeout(SILENT_CONNECT_TIMEOUT_MS);
+        conn.setReadTimeout(SILENT_READ_TIMEOUT_MS);
+        if (resumeFrom > 0) {
+            conn.setRequestProperty("Range", "bytes=" + resumeFrom + "-");
+        }
+        return conn;
+    }
+
+    // Resumable silent download.
+    //
+    // The old code deleted the partial .tmp (and any finished file) at the
+    // start of every cold start, opened the output stream truncating, sent no
+    // Range header, and aborted on any >20 s gap between reads. A ~227 MB
+    // APK on mobile data therefore restarted from zero on every app launch
+    // and never finished, so the "Install Update" dialog could never appear.
+    //
+    // Now: the partial .tmp is kept across restarts, the download resumes
+    // from its length via HTTP Range (206), and only a complete-but-wrong
+    // file (signature/digest failure) is discarded. Verification gates are
+    // unchanged and still fail-closed.
     private static void downloadApkSilently(final Context context, final String latestVersion,
                                             final String downloadUrl, final String currentVersion,
                                             final boolean isRebuild, final String assetName,
-                                            final File finalFile) {
+                                            final File finalFile, final Runnable onFinished) {
         if (!isSilentDownloading.compareAndSet(false, true)) {
+            // Another silent download is already running; it signals
+            // completion itself, so report finished here as well.
+            if (onFinished != null) onFinished.run();
             return;
         }
 
@@ -982,7 +1254,9 @@ public class GitHubReleaseChecker {
             @Override
             public void run() {
                 File tempFile = new File(finalFile.getParentFile(), finalFile.getName() + ".tmp");
-                if (tempFile.exists()) tempFile.delete();
+                // A finished file that failed verification is stale/corrupt:
+                // drop it so it can never be mistaken for the update.
+                // The partial .tmp is deliberately KEPT for resume.
                 if (finalFile.exists()) finalFile.delete();
 
                 HttpURLConnection conn = null;
@@ -990,55 +1264,75 @@ public class GitHubReleaseChecker {
                 FileOutputStream out = null;
 
                 try {
-                    String currentUrl = downloadUrl;
-                    int redirectCount = 0;
-                    while (redirectCount < 7) {
-                        URL url = new URL(currentUrl);
-                        conn = (HttpURLConnection) url.openConnection();
-                        conn.setInstanceFollowRedirects(false);
-                        conn.setRequestMethod("GET");
-                        conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Android; Mobile) GooglePhotos-Patched-Updater");
-                        conn.setRequestProperty("Accept-Encoding", "identity");
-                        conn.setRequestProperty("Connection", "keep-alive");
-                        conn.setConnectTimeout(15000);
-                        conn.setReadTimeout(20000);
-
-                        int responseCode = conn.getResponseCode();
-                        if (responseCode == HttpURLConnection.HTTP_MOVED_PERM
-                                || responseCode == HttpURLConnection.HTTP_MOVED_TEMP
-                                || responseCode == HttpURLConnection.HTTP_SEE_OTHER
-                                || responseCode == 307
-                                || responseCode == 308) {
-                            String location = conn.getHeaderField("Location");
-                            conn.disconnect();
-                            if (location != null && !location.isEmpty()) {
-                                if (location.startsWith("/")) {
-                                    URL base = new URL(currentUrl);
-                                    currentUrl = new URL(base.getProtocol(), base.getHost(), base.getPort(), location).toString();
-                                } else {
-                                    currentUrl = location;
-                                }
-                                redirectCount++;
-                                continue;
-                            }
-                        }
-                        break;
+                    String finalUrl = resolveDownloadUrl(downloadUrl);
+                    if (finalUrl == null) {
+                        throw new IOException("Too many redirects resolving download URL");
                     }
 
+                    long alreadyDownloaded = tempFile.exists() ? tempFile.length() : 0;
+
+                    conn = openDownloadConnection(finalUrl, alreadyDownloaded);
                     int code = conn.getResponseCode();
-                    if (code != HttpURLConnection.HTTP_OK) {
+                    boolean resuming = false;
+                    if (code == HttpURLConnection.HTTP_PARTIAL && alreadyDownloaded > 0) {
+                        // Verify the server resumed at exactly our offset.
+                        String contentRange = conn.getHeaderField("Content-Range");
+                        long rangeStart = -1;
+                        if (contentRange != null && contentRange.startsWith("bytes ")) {
+                            try {
+                                rangeStart = Long.parseLong(contentRange.substring(6, contentRange.indexOf('-')));
+                            } catch (Exception ignored) {}
+                        }
+                        if (rangeStart == alreadyDownloaded) {
+                            resuming = true;
+                        } else {
+                            Logger.printInfo(() -> "Server resumed at wrong offset, restarting download from zero");
+                            alreadyDownloaded = 0;
+                            tempFile.delete();
+                            conn.disconnect();
+                            conn = openDownloadConnection(finalUrl, 0);
+                            code = conn.getResponseCode();
+                            if (code != HttpURLConnection.HTTP_OK) {
+                                throw new IOException("Server returned HTTP " + code + " after restart");
+                            }
+                        }
+                    } else if (code == HttpURLConnection.HTTP_OK) {
+                        // Server ignored Range (no resume support): restart from zero.
+                        if (alreadyDownloaded > 0) {
+                            Logger.printInfo(() -> "Server does not support resume, restarting download from zero");
+                            alreadyDownloaded = 0;
+                            tempFile.delete();
+                        }
+                    } else if (code == 416) { // Range Not Satisfiable: stale partial
+                        Logger.printInfo(() -> "Partial file no longer matches server, restarting download from zero");
+                        alreadyDownloaded = 0;
+                        tempFile.delete();
+                        conn.disconnect();
+                        conn = openDownloadConnection(finalUrl, 0);
+                        code = conn.getResponseCode();
+                        if (code != HttpURLConnection.HTTP_OK) {
+                            throw new IOException("Server returned HTTP " + code + " after restart");
+                        }
+                    } else {
                         throw new IOException("Server returned HTTP " + code);
                     }
 
                     in = new BufferedInputStream(conn.getInputStream(), 131072);
-                    out = new FileOutputStream(tempFile);
+                    out = new FileOutputStream(tempFile, resuming);
 
                     byte[] buffer = new byte[131072];
                     int bytesRead;
+                    long totalDownloaded = alreadyDownloaded;
                     while ((bytesRead = in.read(buffer)) != -1) {
                         out.write(buffer, 0, bytesRead);
+                        totalDownloaded += bytesRead;
                     }
                     out.flush();
+                    final long finishedBytes = totalDownloaded;
+                    final boolean didResume = resuming;
+                    final long resumedFrom = alreadyDownloaded;
+                    Logger.printInfo(() -> "Silent download finished: " + finishedBytes + " bytes"
+                            + (didResume ? (" (resumed from " + resumedFrom + ")") : ""));
 
                     File targetApk = finalFile;
                     if (tempFile.renameTo(finalFile) || copyFile(tempFile, finalFile)) {
@@ -1049,25 +1343,22 @@ public class GitHubReleaseChecker {
 
                     if (isVerifiedUpdateApk(context, targetApk, downloadUrl)) {
                         final File readyFile = targetApk;
-                        new Handler(Looper.getMainLooper()).post(new Runnable() {
-                            @Override
-                            public void run() {
-                                showReadyToInstallDialog(context, latestVersion, readyFile, currentVersion,
-                                        isRebuild, assetName);
-                            }
-                        });
+                        showUpdateReady(context, latestVersion, readyFile, currentVersion,
+                                isRebuild, assetName);
                     } else {
+                        Logger.printInfo(() -> "Silently downloaded APK failed verification; discarding");
                         targetApk.delete();
-                        Logger.printInfo(() -> "Silently downloaded update failed verification, deleted");
                     }
                 } catch (Exception e) {
                     Logger.printException(() -> "Error downloading update silently in background", e);
-                    if (tempFile.exists()) tempFile.delete();
+                    // Keep the partial .tmp: the next run resumes it
+                    // instead of restarting a 227 MB download from zero.
                 } finally {
                     isSilentDownloading.set(false);
                     try { if (out != null) out.close(); } catch (Exception ignored) {}
                     try { if (in != null) in.close(); } catch (Exception ignored) {}
                     if (conn != null) conn.disconnect();
+                    if (onFinished != null) onFinished.run();
                 }
             }
         }).start();
@@ -1082,34 +1373,199 @@ public class GitHubReleaseChecker {
             return;
         }
 
-        String displayName = (assetName != null && !assetName.isEmpty())
-                ? assetName
-                : ("GooglePhotos-v" + newVersion + ".apk");
+        // Same title / message as the overlay popup (buildUpdateMessage),
+        // so the in-app dialog and the overlay can never drift in wording.
+        String title = "Install Update";
+        String message = buildUpdateMessage(context, newVersion, isRebuild);
 
-        String title = isRebuild ? "Build Update Ready to Install" : "Update Ready to Install";
-        String message;
-        if (isRebuild) {
-            message = "An updated build of Google Photos (v" + newVersion + ") has been downloaded silently in the background and is ready to install.\n\n" +
-                      "Package: " + displayName + "\n\n" +
-                      "Tap 'Install Now' to update instantly with zero wait time.";
-        } else {
-            message = "A new patched version of Google Photos (v" + newVersion + ") has been downloaded silently in the background and is ready to install.\n\n" +
-                      "Current version: " + currentVersion + "\n" +
-                      "New version: " + newVersion + "\n" +
-                      "Package: " + displayName + "\n\n" +
-                      "Tap 'Install Now' to update instantly with zero wait time.";
+        try {
+            AlertDialog installReadyDialog = new AlertDialog.Builder(context, getDialogTheme(context))
+                    .setTitle(title)
+                    .setMessage(message)
+                    .setPositiveButton("Install", (dialog, which) -> {
+                        installApk(context, apkFile);
+                    })
+                    .setNegativeButton("Later", null)
+                    .setCancelable(true)
+                    .show();
+            styleDialogButtons(installReadyDialog);
+        } catch (Exception e) {
+            Logger.printException(() -> "Error displaying ready to install dialog", e);
         }
+    }
 
-        AlertDialog installReadyDialog = new AlertDialog.Builder(context, getDialogTheme(context))
-                .setTitle(title)
-                .setMessage(message)
-                .setPositiveButton("Install Now", (dialog, which) -> {
-                    installApk(context, apkFile);
-                })
-                .setNegativeButton("Later", null)
-                .setCancelable(true)
-                .show();
-        styleDialogButtons(installReadyDialog);
+    /**
+     * Shows the "Install Update" popup, but only if the app is currently
+     * open: either the Context is a live Activity, or the Activity that ran
+     * the onCreate hook is still alive. With no live Activity this is a
+     * no-op, so a background run stays silent and the popup appears on the
+     * next cold start, from the verified file.
+     */
+    private static void showInstallDialogIfAppOpen(final Context context, final String newVersion,
+                                                   final File apkFile, final String currentVersion,
+                                                   final boolean isRebuild, final String assetName) {
+        final Context dialogContext = resolveDialogContext(context);
+        if (dialogContext == null) return;
+        new Handler(Looper.getMainLooper()).post(new Runnable() {
+            @Override
+            public void run() {
+                showReadyToInstallDialog(dialogContext, newVersion, apkFile,
+                        currentVersion, isRebuild, assetName);
+            }
+        });
+    }
+
+    private static Context resolveDialogContext(Context context) {
+        if (context instanceof Activity) {
+            Activity activity = (Activity) context;
+            if (!activity.isFinishing()
+                    && (Build.VERSION.SDK_INT < Build.VERSION_CODES.JELLY_BEAN_MR1 || !activity.isDestroyed())) {
+                return activity;
+            }
+            return null;
+        }
+        Activity current = (currentActivityRef != null) ? currentActivityRef.get() : null;
+        if (current != null && !current.isFinishing()
+                && (Build.VERSION.SDK_INT < Build.VERSION_CODES.JELLY_BEAN_MR1 || !current.isDestroyed())) {
+            return current;
+        }
+        return null;
+    }
+
+    /**
+     * App display name, shared by the in-app dialog, the overlay popup and
+     * the ongoing notification so all three always show the same name.
+     * (Package-visible: used by {@link UpdateOverlayPopup}.)
+     */
+    static String resolveAppName(Context context) {
+        String appName = "Google Photos";
+        try {
+            CharSequence label = context.getPackageManager().getApplicationLabel(context.getApplicationInfo());
+            if (label != null && label.length() > 0) {
+                appName = label.toString();
+            }
+        } catch (Exception ignored) {}
+        return appName;
+    }
+
+    /**
+     * The update message, shared by the in-app dialog and the overlay popup
+     * so the wording can never drift between them.
+     * (Package-visible: used by {@link UpdateOverlayPopup}.)
+     */
+    static String buildUpdateMessage(Context context, String newVersion, boolean isRebuild) {
+        String appName = resolveAppName(context);
+        if (isRebuild) {
+            return "An updated build of " + appName + " (v" + newVersion + ") Available\n\n" +
+                    "Tap 'Install' to update instantly with zero wait time.";
+        }
+        return "A new version of " + appName + " (v" + newVersion + ") Available\n\n" +
+                "Tap 'Install' to update instantly with zero wait time.";
+    }
+
+    /**
+     * The "update is ready" terminal point. App open: the existing in-app
+     * "Install Update" dialog. App NOT open: the overlay popup over the home
+     * screen / whatever app is in front (if "Display over other apps" is
+     * granted), plus an ongoing notification that stays until the update is
+     * installed. The notification is best-effort on Android 13+: no
+     * POST_NOTIFICATIONS is declared, so it is silently dropped there unless
+     * the user granted it; the overlay is the guaranteed channel.
+     */
+    private static void showUpdateReady(final Context context, final String newVersion, final File apkFile,
+                                        final String currentVersion, final boolean isRebuild, final String assetName) {
+        if (resolveDialogContext(context) != null) {
+            showInstallDialogIfAppOpen(context, newVersion, apkFile, currentVersion, isRebuild, assetName);
+            return;
+        }
+        Context appContext = context.getApplicationContext();
+        if (appContext == null) appContext = context;
+        if (UpdateOverlayPopup.canDrawOverlays(appContext)) {
+            UpdateOverlayPopup.showOverlay(appContext, newVersion, apkFile, currentVersion, isRebuild, assetName);
+        }
+        postUpdateReadyNotification(appContext, newVersion);
+    }
+
+    private static final String UPDATE_READY_CHANNEL_ID = "morphe_update_ready";
+    private static final int UPDATE_READY_NOTIFICATION_ID = 0x4D4F5251; // 'MORQ'
+
+    /**
+     * Ongoing (not swipe-dismissible) notification: the update stays visible
+     * in the shade until it is installed. Tapping it opens the app, whose
+     * onCreate check finds the verified file and shows the install popup
+     * instantly. Never throws: notification posting must not break the
+     * background job.
+     */
+    private static void postUpdateReadyNotification(Context context, String newVersion) {
+        try {
+            NotificationManager manager = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (manager == null) return;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                NotificationChannel channel = manager.getNotificationChannel(UPDATE_READY_CHANNEL_ID);
+                if (channel == null) {
+                    channel = new NotificationChannel(UPDATE_READY_CHANNEL_ID,
+                            "Update available", NotificationManager.IMPORTANCE_HIGH);
+                    channel.setDescription("Shows when an app update is downloaded and ready to install.");
+                    manager.createNotificationChannel(channel);
+                }
+            }
+            Intent launchIntent = context.getPackageManager().getLaunchIntentForPackage(context.getPackageName());
+            PendingIntent contentIntent = null;
+            if (launchIntent != null) {
+                launchIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    flags |= PendingIntent.FLAG_IMMUTABLE;
+                }
+                contentIntent = PendingIntent.getActivity(context, 0, launchIntent, flags);
+            }
+            int smallIcon = 0;
+            try {
+                smallIcon = context.getApplicationInfo().icon;
+            } catch (Exception ignored) {}
+            if (smallIcon == 0) smallIcon = android.R.drawable.ic_dialog_info;
+            Notification.Builder builder;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                builder = new Notification.Builder(context, UPDATE_READY_CHANNEL_ID);
+            } else {
+                builder = new Notification.Builder(context);
+            }
+            builder.setSmallIcon(smallIcon)
+                    .setContentTitle("Update available")
+                    .setContentText(resolveAppName(context) + " v" + newVersion + " is ready to install")
+                    .setOngoing(true)
+                    .setAutoCancel(false);
+            if (contentIntent != null) builder.setContentIntent(contentIntent);
+            manager.notify(UPDATE_READY_NOTIFICATION_ID, builder.build());
+        } catch (Exception e) {
+            Logger.printException(() -> "Failed to post update-ready notification", e);
+        }
+    }
+
+    private static void cancelUpdateReadyNotification(Context context) {
+        try {
+            NotificationManager manager = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (manager != null) manager.cancel(UPDATE_READY_NOTIFICATION_ID);
+        } catch (Exception ignored) {}
+    }
+
+    /**
+     * Opens the "Install unknown apps" setting for this app. Used by the
+     * background install path, where no Activity exists to host a dialog.
+     */
+    static void openUnknownSourcesSettings(Context context) {
+        try {
+            Intent settingsIntent = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES);
+            settingsIntent.setData(Uri.parse("package:" + context.getPackageName()));
+            settingsIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            context.startActivity(settingsIntent);
+        } catch (Exception ex) {
+            try {
+                Intent genericIntent = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES);
+                genericIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                context.startActivity(genericIntent);
+            } catch (Exception ignored) {}
+        }
     }
 
     private static void cleanupOldDownloads(Context context, String activeFileName) {
@@ -1119,8 +1575,13 @@ public class GitHubReleaseChecker {
                 File[] files = dir.listFiles();
                 if (files != null) {
                     for (File file : files) {
-                        if (file.isFile() && file.getName().endsWith(".apk")) {
-                            if (activeFileName != null && file.getName().equals(activeFileName)) {
+                        if (file.isFile() && (file.getName().endsWith(".apk") || file.getName().endsWith(".tmp"))) {
+                            // Spare the active download AND its partial file: the
+                            // silent downloader resumes <name>.tmp across cold
+                            // starts, so deleting it here would restart a
+                            // 227 MB download from zero on every app launch.
+                            if (activeFileName != null && (file.getName().equals(activeFileName)
+                                    || file.getName().equals(activeFileName + ".tmp"))) {
                                 continue;
                             }
                             file.delete();
