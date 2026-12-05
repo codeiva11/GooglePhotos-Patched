@@ -13,13 +13,46 @@ val inAppUpdateCheckerResourcePatch = resourcePatch {
         document("AndroidManifest.xml").use { document ->
             val manifestNode = document.getElementsByTagName("manifest").item(0)
             val existingPermissions = document.getElementsByTagName("uses-permission")
-            val alreadyAdded = (0 until existingPermissions.length).any { i ->
-                (existingPermissions.item(i) as? Element)?.getAttribute("android:name") == "android.permission.REQUEST_INSTALL_PACKAGES"
+            fun hasPermission(name: String): Boolean {
+                return (0 until existingPermissions.length).any { i ->
+                    (existingPermissions.item(i) as? Element)?.getAttribute("android:name") == name
+                }
             }
-            if (!alreadyAdded) {
-                val permissionNode = document.createElement("uses-permission")
-                permissionNode.setAttribute("android:name", "android.permission.REQUEST_INSTALL_PACKAGES")
-                manifestNode.appendChild(permissionNode)
+            fun addPermission(name: String) {
+                if (!hasPermission(name)) {
+                    val permissionNode = document.createElement("uses-permission")
+                    permissionNode.setAttribute("android:name", name)
+                    manifestNode.appendChild(permissionNode)
+                }
+            }
+            addPermission("android.permission.REQUEST_INSTALL_PACKAGES")
+            // Background silent downloads (JobScheduler, survives reboot):
+            // the persisted periodic job needs RECEIVE_BOOT_COMPLETED.
+            addPermission("android.permission.RECEIVE_BOOT_COMPLETED")
+            // Overlay popup over the home screen / any app (UpdateOverlayPopup):
+            // the popup needs "Display over other apps", i.e.
+            // SYSTEM_ALERT_WINDOW. Declaring it only lists the permission;
+            // the user still grants it once in Settings (the onCreate hook
+            // prompts for it). Without the grant the popup can only appear
+            // when the app is opened.
+            addPermission("android.permission.SYSTEM_ALERT_WINDOW")
+
+            // UpdateCheckJobService must be declared in the manifest, or the
+            // system refuses to run the background job. Added idempotently.
+            val applicationNode = document.getElementsByTagName("application").item(0)
+            if (applicationNode != null) {
+                val existingServices = document.getElementsByTagName("service")
+                val serviceAlreadyAdded = (0 until existingServices.length).any { i ->
+                    (existingServices.item(i) as? Element)?.getAttribute("android:name") ==
+                        "app.morphe.extension.shared.updater.UpdateCheckJobService"
+                }
+                if (!serviceAlreadyAdded) {
+                    val serviceNode = document.createElement("service")
+                    serviceNode.setAttribute("android:name", "app.morphe.extension.shared.updater.UpdateCheckJobService")
+                    serviceNode.setAttribute("android:permission", "android.permission.BIND_JOB_SERVICE")
+                    serviceNode.setAttribute("android:exported", "false")
+                    applicationNode.appendChild(serviceNode)
+                }
             }
         }
     }
