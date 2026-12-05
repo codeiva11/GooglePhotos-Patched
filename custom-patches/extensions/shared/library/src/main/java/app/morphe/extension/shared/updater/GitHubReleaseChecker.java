@@ -11,7 +11,6 @@ import android.content.pm.Signature;
 import android.content.pm.SigningInfo;
 import android.net.Uri;
 import android.os.Build;
-import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
@@ -1131,21 +1130,10 @@ public class GitHubReleaseChecker {
             }
         } catch (Exception ignored) {}
 
-        try {
-            File downloadDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
-            if (downloadDir != null && downloadDir.exists() && downloadDir.isDirectory()) {
-                File[] files = downloadDir.listFiles();
-                if (files != null) {
-                    for (File file : files) {
-                        if (file.isFile() && file.getName().startsWith("GooglePhotos-") && file.getName().endsWith(".apk")) {
-                            if (activeFileName != null && file.getName().equals(activeFileName)) {
-                                continue;
-                            }
-                            file.delete();
-                        }
-                    }
-                }
-            }
-        } catch (Exception ignored) {}
+        // The updater NEVER touches the public Downloads folder. Its
+        // downloads live only in the private cache dir cleaned above
+        // (getUpdateDirectory). Sweeping Downloads deleted APKs the user
+        // downloaded themselves (e.g. a manually downloaded GooglePhotos
+        // APK), so that block was removed entirely.
     }
 }
