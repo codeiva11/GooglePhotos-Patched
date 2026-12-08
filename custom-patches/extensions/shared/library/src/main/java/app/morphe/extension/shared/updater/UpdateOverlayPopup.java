@@ -67,9 +67,14 @@ public class UpdateOverlayPopup {
 
     private static final String PREFS_NAME = "morphe_updater";
     private static final String KEY_OVERLAY_PROMPT_LAST_MS = "overlay_prompt_last_ms";
+    private static final String KEY_OVERLAY_PROMPT_APP_VERSION = "overlay_prompt_app_version";
     private static final String KEY_OVERLAY_SNOOZED_VERSION = "overlay_snoozed_version";
     private static final String KEY_OVERLAY_SNOOZED_UNTIL_MS = "overlay_snoozed_until_ms";
     private static final long OVERLAY_PROMPT_MIN_INTERVAL_MS = 24L * 60L * 60L * 1000L; // 1 day
+    // A forced prompt (an update is ready) never fires twice within this
+    // window — the onCreate prompt and the update-ready prompt can otherwise
+    // stack in the same cold start.
+    private static final long OVERLAY_PROMPT_FORCE_DEDUP_MS = 5L * 60L * 1000L; // 5 minutes
     private static final long OVERLAY_SNOOZE_MS = 6L * 60L * 60L * 1000L; // 6 hours = one background cycle
 
     // Same Morphe teal as GitHubReleaseChecker (MORPHE_TEAL_DARK/LIGHT).
@@ -89,6 +94,24 @@ public class UpdateOverlayPopup {
             return Settings.canDrawOverlays(context);
         } catch (Exception e) {
             return false;
+        }
+    }
+
+    /**
+     * This app's version code (longVersionCode on API 28+, versionCode
+     * before that). -1 when it cannot be read; callers then fall back to
+     * the plain time throttle instead of the per-version prompt.
+     */
+    private static long getAppVersionCode(Context context) {
+        try {
+            android.content.pm.PackageInfo info = context.getPackageManager()
+                    .getPackageInfo(context.getPackageName(), 0);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                return info.getLongVersionCode();
+            }
+            return info.versionCode;
+        } catch (Exception e) {
+            return -1;
         }
     }
 
@@ -310,20 +333,61 @@ public class UpdateOverlayPopup {
      * popup still appears on the next app open and the ongoing notification
      * stays in the shade. No-op if already granted or if prompted within
      * the last 24 hours.
+     *
+     * <p>Default-ON: the prompt also fires on the first launch of every new
+     * app version (install or update), even if the 24 hours have not passed
+     * — SharedPreferences survive an update, so without this the prompt
+     * would stay silent after updating. The version the prompt last fired
+     * for is stored, so a user who tapped Later is not nagged again until
+     * the next version or the next day.</p>
+     *
+     * <p>Restricted settings (Android 13+): a sideloaded app cannot turn the
+     * toggle on at all — Android shows "App was denied access" — until the
+     * user first enables "Allow restricted settings" from the app's App info
+     * screen (⋮ menu). No code can bypass that OS restriction, so this prompt
+     * explains the step and offers an "App info" button that opens the app's
+     * App info screen directly, next to the "Allow" button that opens the
+     * overlay-permission page itself.</p>
+     *
+     * @param force when true (an update is ready), the 24-hour throttle is
+     *              bypassed so the user is asked exactly when the grant
+     *              matters; still skipped if a prompt fired within the last
+     *              5 minutes, so the onCreate prompt and the update-ready
+     *              prompt never stack in one cold start.
      */
     public static void maybePromptOverlayPermission(final Activity activity) {
+        maybePromptOverlayPermission(activity, false);
+    }
+
+    public static void maybePromptOverlayPermission(final Activity activity, final boolean force) {
         if (activity == null || activity.isFinishing()) return;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1 && activity.isDestroyed()) return;
         try {
             if (canDrawOverlays(activity)) return;
             SharedPreferences prefs = activity.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            long now = System.currentTimeMillis();
             long lastPrompt = prefs.getLong(KEY_OVERLAY_PROMPT_LAST_MS, 0);
-            if (System.currentTimeMillis() - lastPrompt < OVERLAY_PROMPT_MIN_INTERVAL_MS) return;
-            prefs.edit().putLong(KEY_OVERLAY_PROMPT_LAST_MS, System.currentTimeMillis()).apply();
+            if (force) {
+                // An update is ready: bypass the 24-hour throttle, but never
+                // fire twice within 5 minutes (the onCreate prompt and the
+                // update-ready prompt would otherwise stack in one cold start).
+                if (now - lastPrompt < OVERLAY_PROMPT_FORCE_DEDUP_MS) return;
+            } else if (now - lastPrompt < OVERLAY_PROMPT_MIN_INTERVAL_MS) {
+                // Routine onCreate prompt: 24-hour throttle, except on the
+                // first launch of a new app version — prefs survive an
+                // update, so without this the prompt would stay silent
+                // after updating.
+                long versionCode = getAppVersionCode(activity);
+                long lastVersion = prefs.getLong(KEY_OVERLAY_PROMPT_APP_VERSION, -1);
+                if (versionCode == -1 || versionCode == lastVersion) return;
+            }
+            prefs.edit().putLong(KEY_OVERLAY_PROMPT_LAST_MS, now)
+                    .putLong(KEY_OVERLAY_PROMPT_APP_VERSION, getAppVersionCode(activity))
+                    .apply();
 
             AlertDialog dialog = new AlertDialog.Builder(activity, GitHubReleaseChecker.getDialogTheme(activity))
                     .setTitle("Show updates over other apps")
-                    .setMessage("To show the update popup immediately — even on the home screen or while you use another app — allow this app to 'Display over other apps'.\n\nYou only need to do this once. Until then, updates will only pop up when you open the app.")
+                    .setMessage("To show the update popup immediately — even on the home screen or while you use another app — allow this app to 'Display over other apps'.\n\nIf Android shows 'App was denied access', first allow its restricted settings: open App info → ⋮ → 'Allow restricted settings', then turn the toggle on.\n\nYou only need to do this once. Until then, updates will only pop up when you open the app.")
                     .setPositiveButton("Allow", (d, which) -> {
                         try {
                             Intent intent = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
@@ -332,6 +396,16 @@ public class UpdateOverlayPopup {
                             activity.startActivity(intent);
                         } catch (Exception e) {
                             Logger.printException(() -> "Failed to open overlay permission settings", e);
+                        }
+                    })
+                    .setNeutralButton("App info", (d, which) -> {
+                        try {
+                            Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                    Uri.parse("package:" + activity.getPackageName()));
+                            intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                            activity.startActivity(intent);
+                        } catch (Exception e) {
+                            Logger.printException(() -> "Failed to open app info settings", e);
                         }
                     })
                     .setNegativeButton("Later", null)

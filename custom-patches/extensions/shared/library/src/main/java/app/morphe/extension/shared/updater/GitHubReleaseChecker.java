@@ -81,7 +81,11 @@ public class GitHubReleaseChecker {
     // the onCreate hook prompts for it). Until it is granted, the popup
     // still appears on the next app open, and an ongoing notification (no
     // POST_NOTIFICATIONS declared; best-effort on Android 13+) stays in the
-    // shade until the update is installed.
+    // shade until the update is installed. On Android 13+ a sideloaded app
+    // cannot turn the toggle on until "Allow restricted settings" is enabled
+    // from its App info screen (⋮ menu) — no code can bypass that OS
+    // restriction, so the prompt guides the user there (see
+    // UpdateOverlayPopup.maybePromptOverlayPermission: "App info" button).
     private static final int BACKGROUND_JOB_ID = 0x4D4F5250; // 'MORP'
     private static final long BACKGROUND_CHECK_INTERVAL_MS = 6L * 60L * 60L * 1000L; // 6 hours
     private static final String BACKGROUND_PREFS_NAME = "morphe_updater";
@@ -114,6 +118,8 @@ public class GitHubReleaseChecker {
             currentActivityRef = new WeakReference<>((Activity) context);
             // One-time grant for the overlay popup (see UpdateOverlayPopup):
             // without it the popup can only appear when the app is opened.
+            // Default-ON: the prompt fires on the first launch of every new
+            // app version and is forced again whenever an update is ready.
             UpdateOverlayPopup.maybePromptOverlayPermission((Activity) context);
         }
 
@@ -1413,6 +1419,23 @@ public class GitHubReleaseChecker {
                         currentVersion, isRebuild, assetName);
             }
         });
+        // An update is ready and the overlay grant is still missing: ask for
+        // it now, while the user is looking at the update, so the NEXT update
+        // can pop up over the home screen without opening the app. Posted
+        // after the install dialog, so this prompt shows on top of it:
+        // "Later" leaves the install dialog underneath, "Allow" opens the
+        // overlay settings directly. The prompt's own 5-minute dedup keeps
+        // it from stacking with the onCreate prompt in one cold start.
+        if (dialogContext instanceof Activity
+                && !UpdateOverlayPopup.canDrawOverlays(dialogContext)) {
+            final Activity activity = (Activity) dialogContext;
+            new Handler(Looper.getMainLooper()).post(new Runnable() {
+                @Override
+                public void run() {
+                    UpdateOverlayPopup.maybePromptOverlayPermission(activity, true);
+                }
+            });
+        }
     }
 
     private static Context resolveDialogContext(Context context) {
