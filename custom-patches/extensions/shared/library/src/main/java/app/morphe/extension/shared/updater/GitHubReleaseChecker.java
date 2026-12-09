@@ -116,10 +116,10 @@ public class GitHubReleaseChecker {
         }
         if (context instanceof Activity) {
             currentActivityRef = new WeakReference<>((Activity) context);
-            // One-time grant for the overlay popup (see UpdateOverlayPopup):
-            // without it the popup can only appear when the app is opened.
-            // Default-ON: the prompt fires on the first launch of every new
-            // app version and is forced again whenever an update is ready.
+            // Overlay-permission prompt (see UpdateOverlayPopup): the
+            // overlay feature is OFF by default, so this is a no-op unless
+            // the user explicitly enabled it; without the grant the popup
+            // can only appear when the app is opened.
             UpdateOverlayPopup.maybePromptOverlayPermission((Activity) context);
         }
 
@@ -1421,11 +1421,13 @@ public class GitHubReleaseChecker {
         });
         // An update is ready and the overlay grant is still missing: ask for
         // it now, while the user is looking at the update, so the NEXT update
-        // can pop up over the home screen without opening the app. Posted
-        // after the install dialog, so this prompt shows on top of it:
-        // "Later" leaves the install dialog underneath, "Allow" opens the
-        // overlay settings directly. The prompt's own 5-minute dedup keeps
-        // it from stacking with the onCreate prompt in one cold start.
+        // can pop up over the home screen without opening the app — but only
+        // if the user explicitly enabled the overlay feature; it is OFF by
+        // default, so this is a no-op unless enabled. Posted after the
+        // install dialog, so this prompt shows on top of it: "Later" leaves
+        // the install dialog underneath, "Allow" opens the overlay settings
+        // directly. The prompt's own 5-minute dedup keeps it from stacking
+        // with the onCreate prompt in one cold start.
         if (dialogContext instanceof Activity
                 && !UpdateOverlayPopup.canDrawOverlays(dialogContext)) {
             final Activity activity = (Activity) dialogContext;

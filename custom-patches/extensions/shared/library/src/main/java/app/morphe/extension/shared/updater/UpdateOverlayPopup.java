@@ -44,8 +44,10 @@ import java.io.File;
  * popup is visible immediately, over whatever is on screen, is a
  * {@code TYPE_APPLICATION_OVERLAY} window — which needs the one-time
  * "Display over other apps" grant (SYSTEM_ALERT_WINDOW). That grant cannot
- * be bypassed in code: the app detects the missing permission and guides
- * the user to Settings once ({@link #maybePromptOverlayPermission}).</p>
+ * be bypassed in code: when the feature is enabled, the app detects the
+ * missing permission and guides the user to Settings once
+ * ({@link #maybePromptOverlayPermission}); by default the feature is off
+ * and no prompt appears at all.</p>
  *
  * <p>Persistence: the popup keeps coming back until the update is actually
  * installed. "Later" (or Back, or tapping outside the card) is only a
@@ -70,6 +72,14 @@ public class UpdateOverlayPopup {
     private static final String KEY_OVERLAY_PROMPT_APP_VERSION = "overlay_prompt_app_version";
     private static final String KEY_OVERLAY_SNOOZED_VERSION = "overlay_snoozed_version";
     private static final String KEY_OVERLAY_SNOOZED_UNTIL_MS = "overlay_snoozed_until_ms";
+    // "Show updates over other apps" is OFF by default: the permission
+    // prompt below only fires when the user has explicitly enabled the
+    // overlay feature (opt-in). There is no settings toggle for it yet, so
+    // the prompt never auto-fires — when Android has not granted the
+    // permission, updates arrive through the in-app dialog + notification
+    // instead, and the user is never nagged with a prompt whose Allow
+    // button Android blocks ("App was denied access").
+    private static final String KEY_OVERLAY_FEATURE_ENABLED = "overlay_feature_enabled";
     private static final long OVERLAY_PROMPT_MIN_INTERVAL_MS = 24L * 60L * 60L * 1000L; // 1 day
     // A forced prompt (an update is ready) never fires twice within this
     // window — the onCreate prompt and the update-ready prompt can otherwise
@@ -95,6 +105,36 @@ public class UpdateOverlayPopup {
         } catch (Exception e) {
             return false;
         }
+    }
+
+    /**
+     * Whether the user explicitly enabled the "show updates over other
+     * apps" overlay feature. OFF by default — the permission prompt in
+     * {@link #maybePromptOverlayPermission} only fires when this is true.
+     * The overlay popup itself additionally requires the SYSTEM_ALERT_WINDOW
+     * grant ({@link #canDrawOverlays}), so a manually granted permission
+     * still works even while the prompt stays off.
+     */
+    public static boolean isOverlayFeatureEnabled(Context context) {
+        try {
+            return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .getBoolean(KEY_OVERLAY_FEATURE_ENABLED, false);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /**
+     * Opt-in for the overlay feature (a future settings toggle would call
+     * this). Turning it on lets {@link #maybePromptOverlayPermission} ask
+     * for the grant; turning it off silences the prompt again.
+     */
+    public static void setOverlayFeatureEnabled(Context context, boolean enabled) {
+        try {
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+                    .putBoolean(KEY_OVERLAY_FEATURE_ENABLED, enabled)
+                    .apply();
+        } catch (Exception ignored) {}
     }
 
     /**
@@ -326,20 +366,25 @@ public class UpdateOverlayPopup {
     }
 
     /**
-     * One-time-per-day prompt, shown from the onCreate hook, asking the user
-     * to grant "Display over other apps" in Settings so future updates can
-     * pop up without opening the app. This grant cannot be done in code —
-     * the user must tap Allow in Settings once. Until it is granted, the
-     * popup still appears on the next app open and the ongoing notification
-     * stays in the shade. No-op if already granted or if prompted within
-     * the last 24 hours.
+     * Opt-in prompt, shown from the onCreate hook, asking the user to grant
+     * "Display over other apps" in Settings so future updates can pop up
+     * without opening the app — but only when the overlay feature has been
+     * explicitly enabled; by default it never fires (see Default-OFF below).
+     * This grant cannot be done in code — the user must tap Allow in
+     * Settings once. Until it is granted, the popup still appears on the
+     * next app open and the ongoing notification stays in the shade. No-op
+     * if the feature is off, if already granted, or if prompted within the
+     * last 24 hours.
      *
-     * <p>Default-ON: the prompt also fires on the first launch of every new
-     * app version (install or update), even if the 24 hours have not passed
-     * — SharedPreferences survive an update, so without this the prompt
-     * would stay silent after updating. The version the prompt last fired
-     * for is stored, so a user who tapped Later is not nagged again until
-     * the next version or the next day.</p>
+     * <p>Default-OFF: the prompt only fires when the user has explicitly
+     * enabled the overlay feature ({@link #isOverlayFeatureEnabled}) — it
+     * never auto-fires on a new version's first launch or when an update
+     * is ready. When Android has not granted the permission, the option
+     * stays off and updates arrive through the in-app dialog + the ongoing
+     * notification instead; prompting anyway would only hit Android's "App
+     * was denied access" restricted-settings block. The version the prompt
+     * last fired for is still stored, so an enabled user who tapped Later
+     * is not nagged again until the next version or the next day.</p>
      *
      * <p>Restricted settings (Android 13+): a sideloaded app cannot turn the
      * toggle on at all — Android shows "App was denied access" — until the
@@ -362,6 +407,13 @@ public class UpdateOverlayPopup {
     public static void maybePromptOverlayPermission(final Activity activity, final boolean force) {
         if (activity == null || activity.isFinishing()) return;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1 && activity.isDestroyed()) return;
+        // Default-OFF: when the overlay feature has not been explicitly
+        // enabled, never prompt — not on a new version's first launch, not
+        // even when an update is ready. If Android has not granted the
+        // permission, the option stays off and updates arrive through the
+        // in-app dialog + notification; prompting anyway would only hit
+        // Android's "App was denied access" restricted-settings block.
+        if (!isOverlayFeatureEnabled(activity)) return;
         try {
             if (canDrawOverlays(activity)) return;
             SharedPreferences prefs = activity.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);

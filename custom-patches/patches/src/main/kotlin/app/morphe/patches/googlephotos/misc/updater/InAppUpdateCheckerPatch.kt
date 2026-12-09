@@ -32,9 +32,9 @@ val inAppUpdateCheckerResourcePatch = resourcePatch {
             // Overlay popup over the home screen / any app (UpdateOverlayPopup):
             // the popup needs "Display over other apps", i.e.
             // SYSTEM_ALERT_WINDOW. Declaring it only lists the permission;
-            // the user still grants it once in Settings (the onCreate hook
-            // prompts for it). Without the grant the popup can only appear
-            // when the app is opened.
+            // the user still grants it once in Settings. The overlay feature
+            // is OFF by default (no prompt), so without the grant the popup
+            // can only appear when the app is opened.
             addPermission("android.permission.SYSTEM_ALERT_WINDOW")
 
             // UpdateCheckJobService must be declared in the manifest, or the
