@@ -142,13 +142,20 @@ public class GmsCoreSupportPatch {
                 return;
             }
 
-            if (isAndroidAutomotive(context) || isGooglePhotos(context)) {
-                // Ignore Android Automotive devices (Google built-in) and Google Photos,
-                // as Photos does not require persistent background GmsCore services.
-                Logger.printDebug(() -> "Skipping battery optimization check (Automotive or Google Photos)");
-                if (isGooglePhotos(context)) {
-                    requestAllDefaultPermissions(context);
-                }
+            if (isAndroidAutomotive(context)) {
+                // Ignore Android Automotive devices (Google built-in).
+                Logger.printDebug(() -> "Skipping battery optimization check (Automotive)");
+            } else if (isGooglePhotos(context)) {
+                requestAllDefaultPermissions(context);
+                // Google Photos backup is a background job. Unlike the stock
+                // Play Store install, this sideloaded build starts out battery
+                // optimized, so Android/OEM power management defers or kills
+                // its upload jobs as soon as the app is minimized or closed
+                // and backup only progresses in the foreground. The same
+                // applies to GmsCore, which holds the account session the
+                // backup runs through. Ask once per launch (max 3 times)
+                // to whitelist whichever of the two is still restricted.
+                checkPhotosBatteryWhitelist(context);
             } else if (batteryOptimizationsEnabled(context)) {
                 Logger.printInfo(() -> "GmsCore is not whitelisted from battery optimizations");
 
@@ -179,6 +186,90 @@ public class GmsCoreSupportPatch {
             }
         } catch (Exception ex) {
             Logger.printException(() -> "checkGmsCore failure", ex);
+        }
+    }
+
+    private static final String PREF_BATTERY_DIALOG_SHOWN_COUNT
+            = "battery_whitelist_dialog_shown_count";
+
+    /**
+     * Google Photos only: if Photos itself or GmsCore is still battery
+     * optimized, show a one-tap dialog to whitelist the restricted one so
+     * background backup keeps uploading when the app is minimized or closed.
+     * Shown at most once per launch and at most 3 launches total; after the
+     * grant (or after 3 dismissals) it never appears again.
+     */
+    private static void checkPhotosBatteryWhitelist(Activity context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+            return;
+        }
+        var powerManager = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
+        boolean photosWhitelisted =
+                powerManager.isIgnoringBatteryOptimizations(context.getPackageName());
+        boolean gmsCoreWhitelisted = !batteryOptimizationsEnabled(context);
+        if (photosWhitelisted && gmsCoreWhitelisted) {
+            return;
+        }
+
+        var prefs = context.getSharedPreferences(MORPHE_PREFERENCES_NAME, Context.MODE_PRIVATE);
+        int shownCount = prefs.getInt(PREF_BATTERY_DIALOG_SHOWN_COUNT, 0);
+        if (shownCount >= 3) {
+            Logger.printDebug(() -> "Battery whitelist dialog already shown 3 times, not asking again");
+            return;
+        }
+        prefs.edit().putInt(PREF_BATTERY_DIALOG_SHOWN_COUNT, shownCount + 1).apply();
+
+        final String targetPackage = !photosWhitelisted
+                ? context.getPackageName()
+                : GMS_CORE_PACKAGE_NAME;
+        final String message = !photosWhitelisted
+                ? "Backup stops when Google Photos is minimized or closed because "
+                        + "Android restricts the app in the background. Allow unrestricted "
+                        + "battery use so backup keeps uploading in the background."
+                : "MicroG is restricted in the background, which can stop Google Photos "
+                        + "backup. Allow unrestricted battery use for MicroG so backup "
+                        + "keeps uploading when the app is minimized or closed.";
+        Logger.printInfo(() -> "Battery whitelist needed for " + targetPackage
+                + " so background backup keeps running");
+
+        Utils.runOnMainThreadDelayed(() -> {
+            try {
+                if (context.isFinishing()) {
+                    return;
+                }
+                Pair<Dialog, LinearLayout> dialogPair = CustomDialog.create(
+                        context,
+                        "Background backup",
+                        message,
+                        null,
+                        "Allow",
+                        () -> openDisableBatteryOptimizationsIntent(context, targetPackage),
+                        null,
+                        null,
+                        null,
+                        true
+                );
+                Dialog dialog = dialogPair.first;
+                dialog.setCancelable(true);
+                Utils.showDialog(context, dialog);
+            } catch (Throwable t) {
+                Logger.printException(() -> "Failed to show battery whitelist dialog", t);
+            }
+        }, 100);
+    }
+
+    @SuppressLint("BatteryLife") // REQUEST_IGNORE_BATTERY_OPTIMIZATIONS is declared in the manifest.
+    private static void openDisableBatteryOptimizationsIntent(Activity activity, String packageName) {
+        try {
+            Intent intent = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+            intent.setData(Uri.fromParts("package", packageName, null));
+            activity.startActivityForResult(intent, 0);
+        } catch (Throwable t) {
+            Logger.printException(() -> "Battery whitelist intent failed, opening settings list", t);
+            try {
+                activity.startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+            } catch (Throwable ignored) {
+            }
         }
     }
 
